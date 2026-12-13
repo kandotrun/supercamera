@@ -3,6 +3,8 @@
  * MFi probe on EP1, open on EP2, read video from EP2 (0x82).
  * Reassembles JPEG frames and saves them.
  */
+#include "arguments.hpp"
+#include <limits>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -340,8 +342,9 @@ static void capture(UsbSupercamera *usb) {
 int main(int argc, char **argv)
 {
     int max_frames = 5;
-    if (argc > 1) {
-        max_frames = std::atoi(argv[1]);
+    if (argc > 2 || (argc == 2 && !parse_positive_argument(argv[1], std::numeric_limits<int>::max(), max_frames))) {
+        std::cerr << "Usage: " << argv[0] << " [positive-frame-count]\n";
+        return 2;
     }
 
     try {

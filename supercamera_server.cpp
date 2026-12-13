@@ -11,6 +11,7 @@
  * 
  * Usage: ./supercamera_server [port]
  */
+#include "arguments.hpp"
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -559,8 +560,9 @@ static void capture_loop(UsbSupercamera *usb) {
 int main(int argc, char **argv)
 {
     int port = 8080;
-    if (argc > 1) {
-        port = std::atoi(argv[1]);
+    if (argc > 2 || (argc == 2 && !parse_positive_argument(argv[1], 65535, port))) {
+        std::cerr << "Usage: " << argv[0] << " [port: 1-65535]\n";
+        return 2;
     }
 
     try {
