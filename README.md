@@ -32,6 +32,10 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 Open `http://<host>:8080/` in a browser for the live view.
 
+The server accepts one optional port from 1 to 65535 and defaults to 8080. To save JPEGs instead, run `./supercamera_capture 10` for ten frames, or omit the frame count for five. Both programs reject invalid arguments before accessing USB.
+
+Run `bash tests/arguments.sh` on Linux to check the argument handling. The test substitutes the USB initialization call at link time, so it needs the build dependencies above and can run without a camera.
+
 ### Running as a systemd service
 
 ```bash
