@@ -26,6 +26,11 @@ check() {
 }
 
 for tool in capture server; do
+    for flag in -h --help; do
+        check 0 "$tool" "$flag"
+        grep -q '^Usage:' "$dir/out"
+        check 2 "$tool" "$flag" 1
+    done
     check 99 "$tool"
     check 99 "$tool" 1
     check 99 "$tool" 005
