@@ -560,6 +560,10 @@ static void capture_loop(UsbSupercamera *usb) {
 int main(int argc, char **argv)
 {
     int port = 8080;
+    if (argc == 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help")) {
+        std::cout << "Usage: " << argv[0] << " [port: 1-65535]\n";
+        return 0;
+    }
     if (argc > 2 || (argc == 2 && !parse_positive_argument(argv[1], 65535, port))) {
         std::cerr << "Usage: " << argv[0] << " [port: 1-65535]\n";
         return 2;

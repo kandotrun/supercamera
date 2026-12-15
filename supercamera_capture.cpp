@@ -342,6 +342,10 @@ static void capture(UsbSupercamera *usb) {
 int main(int argc, char **argv)
 {
     int max_frames = 5;
+    if (argc == 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help")) {
+        std::cout << "Usage: " << argv[0] << " [positive-frame-count]\n";
+        return 0;
+    }
     if (argc > 2 || (argc == 2 && !parse_positive_argument(argv[1], std::numeric_limits<int>::max(), max_frames))) {
         std::cerr << "Usage: " << argv[0] << " [positive-frame-count]\n";
         return 2;
