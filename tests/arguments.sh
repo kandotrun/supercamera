@@ -42,4 +42,6 @@ done
 check 99 server 65535
 check 2 server 65536
 check 99 capture 65536
+check 99 capture 2147483647
+check 2 capture 2147483648
 test "$failures" = 0
