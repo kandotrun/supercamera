@@ -12,6 +12,7 @@
  * Usage: ./supercamera_server [port]
  */
 #include "arguments.hpp"
+#include "http_server.hpp"
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -324,16 +325,12 @@ public:
 
 /* ============ Shared frame state ============ */
 
-static std::mutex frame_mtx;
-static byteVector latest_frame;
-static std::atomic_uint32_t frame_count{0};
+static SharedFrameState frame_state;
 static std::atomic_bool exit_program = false;
 
 static void pic_callback(const byteVector &pic)
 {
-    std::lock_guard lock(frame_mtx);
-    latest_frame = pic;
-    frame_count++;
+    frame_state.update(pic);
 }
 
 /* ============ HTTP Server ============ */
@@ -360,140 +357,8 @@ a { color: #4af; }
 </html>
 )HTML";
 
-static void send_all(int fd, const char *data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return;
-        sent += n;
-    }
-}
-
-static void send_all(int fd, const std::string &s) {
-    send_all(fd, s.data(), s.size());
-}
-
 static void handle_client(int fd) {
-    char buf[4096];
-    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) {
-        close(fd);
-        return;
-    }
-    buf[n] = '\0';
-    std::string req(buf);
-
-    std::string path = "/";
-    size_t sp1 = req.find(' ');
-    size_t sp2 = req.find(' ', sp1 + 1);
-    if (sp1 != std::string::npos && sp2 != std::string::npos) {
-        path = req.substr(sp1 + 1, sp2 - sp1 - 1);
-    }
-
-    if (path == "/" || path == "/index.html") {
-        std::string resp = "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: text/html; charset=utf-8\r\n"
-                           "Content-Length: " + std::to_string(strlen(HTML_PAGE)) + "\r\n"
-                           "Connection: close\r\n\r\n";
-        send_all(fd, resp);
-        send_all(fd, HTML_PAGE, strlen(HTML_PAGE));
-        close(fd);
-    } else if (path == "/snapshot") {
-        byteVector frame;
-        {
-            std::lock_guard lock(frame_mtx);
-            frame = latest_frame;
-        }
-        if (frame.empty()) {
-            std::string resp = "HTTP/1.1 503 Service Unavailable\r\n"
-                               "Content-Type: text/plain\r\n"
-                               "Content-Length: 20\r\n"
-                               "Connection: close\r\n\r\n"
-                               "No frame available yet";
-            send_all(fd, resp);
-            close(fd);
-            return;
-        }
-        std::string resp = "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: image/jpeg\r\n"
-                           "Content-Length: " + std::to_string(frame.size()) + "\r\n"
-                           "Cache-Control: no-store\r\n"
-                           "Connection: close\r\n\r\n";
-        send_all(fd, resp);
-        send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size());
-        close(fd);
-    } else if (path == "/stream.raw") {
-        /* Raw MJPEG stream: consecutive JPEG frames with no multipart framing.
-         * ffmpeg can consume this with: ffmpeg -f mjpeg -i http://host:8080/stream.raw ... */
-        std::string resp = "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: video/x-mjpeg\r\n"
-                           "Cache-Control: no-store\r\n"
-                           "Connection: keep-alive\r\n\r\n";
-        send_all(fd, resp);
-
-        uint32_t last_count = 0;
-        struct timeval tv;
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        while (!exit_program) {
-            byteVector frame;
-            uint32_t count;
-            {
-                std::lock_guard lock(frame_mtx);
-                frame = latest_frame;
-                count = frame_count.load();
-            }
-            if (!frame.empty() && count != last_count) {
-                last_count = count;
-                send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size());
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        }
-        close(fd);
-    } else if (path == "/stream") {
-        std::string resp = "HTTP/1.1 200 OK\r\n"
-                           "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
-                           "Cache-Control: no-store\r\n"
-                           "Connection: keep-alive\r\n\r\n";
-        send_all(fd, resp);
-
-        uint32_t last_count = 0;
-        struct timeval tv;
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        while (!exit_program) {
-            byteVector frame;
-            uint32_t count;
-            {
-                std::lock_guard lock(frame_mtx);
-                frame = latest_frame;
-                count = frame_count.load();
-            }
-            if (!frame.empty() && count != last_count) {
-                last_count = count;
-                std::string header = "--frame\r\n"
-                                     "Content-Type: image/jpeg\r\n"
-                                     "Content-Length: " + std::to_string(frame.size()) + "\r\n\r\n";
-                send_all(fd, header);
-                send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size());
-                send_all(fd, "\r\n");
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        }
-        close(fd);
-    } else {
-        std::string resp = "HTTP/1.1 404 Not Found\r\n"
-                           "Content-Type: text/plain\r\n"
-                           "Content-Length: 9\r\n"
-                           "Connection: close\r\n\r\n"
-                           "Not Found";
-        send_all(fd, resp);
-        close(fd);
-    }
+    handle_http_client(fd, frame_state, exit_program, HTML_PAGE);
 }
 
 static void http_server(int port) {
