@@ -63,18 +63,6 @@ inline bool send_all(int fd, const std::string &s) {
     return send_all(fd, s.data(), s.size());
 }
 
-inline bool peer_disconnected(int fd) {
-    char peek = 0;
-    const ssize_t n = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0) {
-        return true;
-    }
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        return true;
-    }
-    return false;
-}
-
 inline void handle_http_client(int fd, SharedFrameState &state,
                                const std::atomic_bool &exit_program,
                                const char *html_page) {
@@ -148,8 +136,6 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                 if (!send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size())) {
                     break;
                 }
-            } else if (peer_disconnected(fd)) {
-                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
@@ -183,8 +169,6 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                     !send_all(fd, "\r\n")) {
                     break;
                 }
-            } else if (peer_disconnected(fd)) {
-                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }

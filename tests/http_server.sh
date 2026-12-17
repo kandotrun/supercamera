@@ -44,12 +44,16 @@ static void assert_stream_exits_on_disconnect(const char *request) {
     assert(n > 0);
     assert(std::string(hdr, static_cast<size_t>(n)).find("200 OK") != std::string::npos);
 
-    // Push one frame and verify client receives bytes.
+    // Half-closing the client write direction (SHUT_WR) must NOT stop streaming.
+    assert(shutdown(fds[1], SHUT_WR) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // Push one frame and verify half-closed client still receives bytes.
     state.update({0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9});
     n = recv(fds[1], hdr, sizeof(hdr), 0);
     assert(n > 0);
 
-    // Disconnect client while exit_flag remains false; handler must terminate cleanly.
+    // Fully close the client while exit_flag remains false; next frame write must exit cleanly.
     close(fds[1]);
     state.update({0xFF, 0xD8, 0x03, 0x04, 0xFF, 0xD9});
 
