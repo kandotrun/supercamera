@@ -38,7 +38,8 @@ inline std::string parse_request_path(std::string_view req) {
     if (sp2 == std::string_view::npos || sp2 <= sp1 + 1) {
         return "/";
     }
-    return std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+    const auto target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    return std::string(target.substr(0, target.find('?')));
 }
 
 inline bool send_all(int fd, const char *data, size_t len) {
