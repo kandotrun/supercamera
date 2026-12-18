@@ -65,6 +65,9 @@ static void assert_stream_exits_on_disconnect(const char *request) {
 int main() {
     // Request-line parsing handles valid, missing-space, and multiline edge cases safely.
     assert(parse_request_path("GET /snapshot HTTP/1.1\r\nHost: local\r\n\r\n") == "/snapshot");
+    assert(parse_request_path("GET /snapshot?t=123 HTTP/1.1\r\n") == "/snapshot");
+    assert(parse_request_path("GET /index.html? HTTP/1.1\r\n") == "/index.html");
+    assert(parse_request_path("GET /other%3Fpath HTTP/1.1\r\n") == "/other%3Fpath");
     assert(parse_request_path("MALFORMED_WITHOUT_SPACES\r\n") == "/");
     assert(parse_request_path("GET /only-one-space\r\nHost: a b\r\n") == "/");
 
