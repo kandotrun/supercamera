@@ -96,6 +96,30 @@ int main() {
         assert(body.size() == 22);
     }
 
+    // A snapshot must preserve binary data, including bytes after an embedded NUL.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        state.update({0xff, 0xd8, 0x00, 0x42, 0xff, 0xd9});
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        assert(send_all(fds[1], std::string("GET /snapshot HTTP/1.1\r\n\r\n")));
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string headers = resp.substr(0, sep + 2);
+        assert(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(headers.find("\r\nContent-Type: image/jpeg\r\n") != std::string::npos);
+        assert(headers.find("\r\nContent-Length: 6\r\n") != std::string::npos);
+        assert(resp.substr(sep + 4) == std::string("\xff\xd8\x00\x42\xff\xd9", 6));
+    }
+
     // Both streaming endpoints terminate cleanly when the client disconnects.
     assert_stream_exits_on_disconnect("GET /stream HTTP/1.1\r\n\r\n");
     assert_stream_exits_on_disconnect("GET /stream.raw HTTP/1.1\r\n\r\n");
