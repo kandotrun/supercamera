@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 struct SharedFrameState {
@@ -64,17 +65,75 @@ inline bool send_all(int fd, const std::string &s) {
     return send_all(fd, s.data(), s.size());
 }
 
+enum class RequestReadStatus {
+    Ok,
+    Closed,
+    TooLong,
+    Error,
+};
+
+inline RequestReadStatus read_request_line(int fd, std::string &out,
+                                           size_t max_bytes = 4096,
+                                           int timeout_ms = 5000) {
+    out.clear();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char buf[1024];
+
+    while (out.size() < max_bytes) {
+        if (timeout_ms > 0) {
+            const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining_us <= 0) {
+                return RequestReadStatus::Error;
+            }
+            struct timeval tv{};
+            tv.tv_sec = remaining_us / 1000000;
+            tv.tv_usec = remaining_us % 1000000;
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        }
+
+        const size_t space = max_bytes - out.size();
+        const size_t chunk = space < sizeof(buf) ? space : sizeof(buf);
+        const ssize_t n = recv(fd, buf, chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return RequestReadStatus::Error;
+        }
+        if (n == 0) {
+            return out.empty() ? RequestReadStatus::Closed : RequestReadStatus::Ok;
+        }
+        const size_t count = static_cast<size_t>(n);
+        out.append(buf, count);
+        if (std::memchr(buf, '\n', count) != nullptr) {
+            return RequestReadStatus::Ok;
+        }
+    }
+    return RequestReadStatus::TooLong;
+}
+
 inline void handle_http_client(int fd, SharedFrameState &state,
                                const std::atomic_bool &exit_program,
-                               const char *html_page) {
-    char buf[4096];
-    const ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) {
+                               const char *html_page,
+                               int recv_timeout_ms = 5000) {
+    std::string request;
+    const RequestReadStatus status = read_request_line(fd, request, 4096, recv_timeout_ms);
+    if (status == RequestReadStatus::TooLong) {
+        const std::string body = "URI Too Long";
+        const std::string resp = "HTTP/1.1 414 URI Too Long\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+        send_all(fd, resp);
         close(fd);
         return;
     }
-    buf[n] = '\0';
-    const std::string path = parse_request_path(std::string_view(buf, static_cast<size_t>(n)));
+    if (status != RequestReadStatus::Ok) {
+        close(fd);
+        return;
+    }
+    const std::string path = parse_request_path(request);
 
     if (path == "/" || path == "/index.html") {
         const size_t html_len = std::strlen(html_page);

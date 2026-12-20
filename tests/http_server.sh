@@ -120,6 +120,98 @@ int main() {
         assert(resp.substr(sep + 4) == std::string("\xff\xd8\x00\x42\xff\xd9", 6));
     }
 
+    // Fragmented request lines must still route to the full path instead of falling back to "/".
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        state.update({0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9});
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        assert(send_all(fds[1], std::string("GET /snap")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(send_all(fds[1], std::string("shot?v=1 HTTP/1.1\r\nHost: local\r\n\r\n")));
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string headers = resp.substr(0, sep + 2);
+        assert(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(headers.find("\r\nContent-Type: image/jpeg\r\n") != std::string::npos);
+        assert(resp.substr(sep + 4) == std::string("\xff\xd8\x11\x22\xff\xd9", 6));
+    }
+
+    // An overlong request line without a newline must return 414 instead of misrouting to "/".
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        const std::string huge = "GET /" + std::string(5000, 'a') + " HTTP/1.1\r\n\r\n";
+        (void)send_all(fds[1], huge);
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string headers = resp.substr(0, sep + 2);
+        const std::string body = resp.substr(sep + 4);
+        assert(headers.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
+        assert(headers.find("\r\nContent-Length: " + std::to_string(body.size()) + "\r\n") != std::string::npos);
+        assert(body == "URI Too Long");
+    }
+
+    // A request line of exactly 4096 bytes ending in LF is accepted, not 414.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        state.update({0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9});
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        const std::string prefix = "GET /snapshot?";
+        const std::string suffix = " HTTP/1.1\r\n";
+        const std::string exact = prefix + std::string(4096 - prefix.size() - suffix.size(), 'q') + suffix;
+        assert(exact.size() == 4096);
+        assert(send_all(fds[1], exact));
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep + 2).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(resp.substr(sep + 4) == std::string("\xff\xd8\xaa\xbb\xff\xd9", 6));
+    }
+
+    // A stalled client that never finishes the request line must time out and close cleanly.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        auto done = std::async(std::launch::async, [&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 100);
+        });
+        assert(send_all(fds[1], std::string("GET /snap")));
+        auto status = done.wait_for(std::chrono::seconds(2));
+        assert(status == std::future_status::ready);
+        done.get();
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        assert(resp.empty());
+    }
+
     // Both streaming endpoints terminate cleanly when the client disconnects.
     assert_stream_exits_on_disconnect("GET /stream HTTP/1.1\r\n\r\n");
     assert_stream_exits_on_disconnect("GET /stream.raw HTTP/1.1\r\n\r\n");
