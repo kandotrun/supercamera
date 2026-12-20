@@ -7,9 +7,11 @@ trap 'rm -rf -- "$dir"' EXIT
 cat >"$dir/test_http_server.cpp" <<'CPP'
 #include "http_server.hpp"
 
+#include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
 #include <future>
+#include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -118,6 +120,167 @@ int main() {
         assert(headers.find("\r\nContent-Type: image/jpeg\r\n") != std::string::npos);
         assert(headers.find("\r\nContent-Length: 6\r\n") != std::string::npos);
         assert(resp.substr(sep + 4) == std::string("\xff\xd8\x00\x42\xff\xd9", 6));
+    }
+
+    // Fragmented request lines must still route to the full path instead of falling back to "/".
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        state.update({0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9});
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        assert(send_all(fds[1], std::string("GET /snap")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(send_all(fds[1], std::string("shot?v=1 HTTP/1.1\r\nHost: local\r\n\r\n")));
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string headers = resp.substr(0, sep + 2);
+        assert(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(headers.find("\r\nContent-Type: image/jpeg\r\n") != std::string::npos);
+        assert(resp.substr(sep + 4) == std::string("\xff\xd8\x11\x22\xff\xd9", 6));
+    }
+
+    // An overlong request line without a newline must return 414 instead of misrouting to "/".
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        const std::string huge = "GET /" + std::string(5000, 'a') + " HTTP/1.1\r\n\r\n";
+        (void)send_all(fds[1], huge);
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        const std::string headers = resp.substr(0, sep + 2);
+        const std::string body = resp.substr(sep + 4);
+        assert(headers.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
+        assert(headers.find("\r\nContent-Length: " + std::to_string(body.size()) + "\r\n") != std::string::npos);
+        assert(body == "URI Too Long");
+    }
+
+    // A request line of exactly 4096 bytes ending in LF is accepted, not 414.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        state.update({0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9});
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        const std::string prefix = "GET /snapshot?";
+        const std::string suffix = " HTTP/1.1\r\n";
+        const std::string exact_line = prefix + std::string(4096 - prefix.size() - suffix.size(), 'q') + suffix;
+        assert(exact_line.size() == 4096);
+        assert(send_all(fds[1], exact_line + "\r\n"));
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep + 2).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(resp.substr(sep + 4) == std::string("\xff\xd8\xaa\xbb\xff\xd9", 6));
+    }
+
+    // Large headers (> 1024 bytes, e.g. Cookie) over real loopback TCP must be fully drained
+    // so closing the socket after a multi-KB snapshot never sends TCP RST and truncates the JPEG.
+    {
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(listen_fd >= 0);
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+        assert(listen(listen_fd, 1) == 0);
+        socklen_t addr_len = sizeof(addr);
+        assert(getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &addr_len) == 0);
+
+        std::vector<uint8_t> big_frame(24000, 0x5A);
+        big_frame[0] = 0xFF;
+        big_frame[1] = 0xD8;
+        big_frame[big_frame.size() - 2] = 0xFF;
+        big_frame[big_frame.size() - 1] = 0xD9;
+        SharedFrameState state;
+        state.update(big_frame);
+        std::atomic_bool exit_flag{false};
+
+        std::thread srv([&] {
+            int accepted = accept(listen_fd, nullptr, nullptr);
+            assert(accepted >= 0);
+            handle_http_client(accepted, state, exit_flag, "<html>ok</html>");
+            close(listen_fd);
+        });
+
+        int client_fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(client_fd >= 0);
+        int rcvbuf = 4096;
+        (void)setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        assert(connect(client_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+        const std::string req = "GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: a=" +
+                                std::string(2000, 'c') + "\r\n\r\n";
+        assert(send_all(client_fd, req));
+        const std::string resp = read_all(client_fd);
+        close(client_fd);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep + 2).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(resp.substr(sep + 4).size() == big_frame.size());
+    }
+
+    // Oversized header blocks (> 16 KiB without blank line) return 431 cleanly.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        std::thread srv([&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        const std::string huge_headers = "GET /snapshot HTTP/1.1\r\nX-Big: " + std::string(17000, 'h') + "\r\n\r\n";
+        (void)send_all(fds[1], huge_headers);
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        srv.join();
+
+        const size_t sep = resp.find("\r\n\r\n");
+        assert(sep != std::string::npos);
+        assert(resp.substr(0, sep + 2).starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+        assert(resp.substr(sep + 4) == "Request Header Fields Too Large");
+    }
+
+    // A stalled client that never finishes the request line must time out and close cleanly.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        auto done = std::async(std::launch::async, [&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 100);
+        });
+        assert(send_all(fds[1], std::string("GET /snap")));
+        auto status = done.wait_for(std::chrono::seconds(2));
+        assert(status == std::future_status::ready);
+        done.get();
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        assert(resp.empty());
     }
 
     // Both streaming endpoints terminate cleanly when the client disconnects.
