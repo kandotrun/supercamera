@@ -140,6 +140,14 @@ ffmpeg -f mjpeg -i http://127.0.0.1:8080/stream \
 | `deploy/supercamera.service` | systemd service unit |
 | `deploy/99-supercamera.rules` | udev rule (USB permissions 0666) |
 
+## Feedback & Feature Requests
+
+Both humans and AI agents can submit bug reports or feature requests through the unified intake (please do not include personal data, secrets, or credentials):
+
+- Guide & API spec: https://kan.2-38.com/en/feedback
+- Agent skill: https://kan.2-38.com/SKILL.md
+- Public MCP: `https://kan.2-38.com/mcp` (`get_feedback_challenge` → `submit_feedback` with `project: "kandotrun/supercamera"`)
+
 ## License
 
 CC0 — protocol analysis builds on findings from [hbens/geek-szitman-supercamera](https://github.com/hbens/geek-szitman-supercamera) (CC0) and [Tibiaworx/usee-plus-camera](https://github.com/Tibiaworx/usee-plus-camera).
