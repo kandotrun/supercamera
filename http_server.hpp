@@ -68,18 +68,21 @@ inline bool send_all(int fd, const std::string &s) {
 enum class RequestReadStatus {
     Ok,
     Closed,
-    TooLong,
+    UriTooLong,
+    HeadersTooLarge,
     Error,
 };
 
-inline RequestReadStatus read_request_line(int fd, std::string &out,
-                                           size_t max_bytes = 4096,
+inline RequestReadStatus read_request_head(int fd, std::string &out,
+                                           size_t max_line_bytes = 4096,
+                                           size_t max_header_bytes = 16384,
                                            int timeout_ms = 5000) {
     out.clear();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    char buf[1024];
+    char buf[4096];
+    bool saw_line_end = false;
 
-    while (out.size() < max_bytes) {
+    while (out.size() < max_header_bytes) {
         if (timeout_ms > 0) {
             const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 deadline - std::chrono::steady_clock::now()).count();
@@ -92,7 +95,7 @@ inline RequestReadStatus read_request_line(int fd, std::string &out,
             (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
 
-        const size_t space = max_bytes - out.size();
+        const size_t space = max_header_bytes - out.size();
         const size_t chunk = space < sizeof(buf) ? space : sizeof(buf);
         const ssize_t n = recv(fd, buf, chunk, 0);
         if (n < 0) {
@@ -104,13 +107,29 @@ inline RequestReadStatus read_request_line(int fd, std::string &out,
         if (n == 0) {
             return out.empty() ? RequestReadStatus::Closed : RequestReadStatus::Ok;
         }
-        const size_t count = static_cast<size_t>(n);
-        out.append(buf, count);
-        if (std::memchr(buf, '\n', count) != nullptr) {
+
+        const size_t prev_len = out.size();
+        out.append(buf, static_cast<size_t>(n));
+
+        if (!saw_line_end) {
+            const size_t lf = out.find('\n', prev_len);
+            if (lf != std::string::npos) {
+                if (lf + 1 > max_line_bytes) {
+                    return RequestReadStatus::UriTooLong;
+                }
+                saw_line_end = true;
+            } else if (out.size() >= max_line_bytes) {
+                return RequestReadStatus::UriTooLong;
+            }
+        }
+
+        const size_t scan_from = prev_len >= 3 ? prev_len - 3 : 0;
+        if (out.find("\r\n\r\n", scan_from) != std::string::npos ||
+            out.find("\n\n", scan_from) != std::string::npos) {
             return RequestReadStatus::Ok;
         }
     }
-    return RequestReadStatus::TooLong;
+    return saw_line_end ? RequestReadStatus::HeadersTooLarge : RequestReadStatus::UriTooLong;
 }
 
 inline void handle_http_client(int fd, SharedFrameState &state,
@@ -118,10 +137,20 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                const char *html_page,
                                int recv_timeout_ms = 5000) {
     std::string request;
-    const RequestReadStatus status = read_request_line(fd, request, 4096, recv_timeout_ms);
-    if (status == RequestReadStatus::TooLong) {
+    const RequestReadStatus status = read_request_head(fd, request, 4096, 16384, recv_timeout_ms);
+    if (status == RequestReadStatus::UriTooLong) {
         const std::string body = "URI Too Long";
         const std::string resp = "HTTP/1.1 414 URI Too Long\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+        send_all(fd, resp);
+        close(fd);
+        return;
+    }
+    if (status == RequestReadStatus::HeadersTooLarge) {
+        const std::string body = "Request Header Fields Too Large";
+        const std::string resp = "HTTP/1.1 431 Request Header Fields Too Large\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n" + body;
