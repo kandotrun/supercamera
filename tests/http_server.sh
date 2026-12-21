@@ -12,20 +12,42 @@ cat >"$dir/test_http_server.cpp" <<'CPP'
 #include <chrono>
 #include <future>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
-static std::string read_all(int fd) {
+static std::string read_all_until(int fd, std::chrono::steady_clock::time_point deadline) {
     std::string out;
     char buf[4096];
     for (;;) {
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        assert(remaining_ms > 0 && "timed out waiting for HTTP response EOF");
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int ready = poll(&pfd, 1, static_cast<int>(remaining_ms));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        assert(ready > 0 && "timed out waiting for HTTP response readability");
+        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+            break;
+        }
+        assert(n > 0);
         out.append(buf, static_cast<size_t>(n));
     }
     return out;
+}
+
+static std::string read_all(int fd, int timeout_ms = 2000) {
+    return read_all_until(fd, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
 
 static void assert_stream_exits_on_disconnect(const char *request) {
@@ -286,6 +308,156 @@ int main() {
     // Both streaming endpoints terminate cleanly when the client disconnects.
     assert_stream_exits_on_disconnect("GET /stream HTTP/1.1\r\n\r\n");
     assert_stream_exits_on_disconnect("GET /stream.raw HTTP/1.1\r\n\r\n");
+
+    // HEAD requests return status and headers with empty bodies and never block on streams.
+    {
+        auto send_request = [](const std::string &req, SharedFrameState &state, bool shutdown_wr = false) {
+            int fds[2];
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            std::atomic_bool exit_flag{false};
+            auto done = std::async(std::launch::async, [&] {
+                handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+            });
+            if (!req.empty()) {
+                assert(send_all(fds[1], req));
+            }
+            if (shutdown_wr) {
+                assert(shutdown(fds[1], SHUT_WR) == 0);
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            const std::string resp = read_all_until(fds[1], deadline);
+            close(fds[1]);
+            assert(done.wait_until(deadline) == std::future_status::ready);
+            done.get();
+            return resp;
+        };
+
+        SharedFrameState empty_state;
+        SharedFrameState populated_state;
+        populated_state.update({0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9});
+
+        // HEAD /
+        {
+            const std::string r = send_request("HEAD / HTTP/1.1\r\n\r\n", empty_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert(hdrs.find("\r\nContent-Length: 15\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        // HEAD /snapshot (503 empty & 200 populated)
+        {
+            const std::string r = send_request("HEAD /snapshot HTTP/1.1\r\n\r\n", empty_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+            assert(hdrs.find("\r\nContent-Length: 22\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        {
+            const std::string r = send_request("HEAD /snapshot HTTP/1.1\r\n\r\n", populated_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert(hdrs.find("\r\nContent-Type: image/jpeg\r\n") != std::string::npos);
+            assert(hdrs.find("\r\nContent-Length: 6\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        // HEAD /stream and HEAD /stream.raw finish immediately with no body.
+        {
+            const std::string r = send_request("HEAD /stream HTTP/1.1\r\n\r\n", populated_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert(hdrs.find("\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        {
+            const std::string r = send_request("HEAD /stream.raw HTTP/1.1\r\n\r\n", populated_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert(hdrs.find("\r\nContent-Type: video/x-mjpeg\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        // HEAD /unknown -> 404 with Content-Length: 9 and empty body.
+        {
+            const std::string r = send_request("HEAD /unknown HTTP/1.1\r\n\r\n", empty_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 404 Not Found\r\n"));
+            assert(hdrs.find("\r\nContent-Length: 9\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        // Unsupported methods return 405 Method Not Allowed with Allow: GET, HEAD.
+        for (const char *req : {"POST /snapshot HTTP/1.1\r\n\r\n", "PUT / HTTP/1.1\r\n\r\n", "DELETE /stream HTTP/1.1\r\n\r\n"}) {
+            const std::string r = send_request(req, populated_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+            assert(hdrs.find("\r\nAllow: GET, HEAD\r\n") != std::string::npos);
+            assert(r.substr(sep + 4) == "Method Not Allowed");
+        }
+        // Malformed request lines and truncated requests at EOF return 400 Bad Request.
+        for (const char *bad : {
+                 "MALFORMED\r\n\r\n",
+                 "GET no-leading-slash HTTP/1.1\r\n\r\n",
+                 "GET / BADPROTO\r\n\r\n",
+                 "GET / extra HTTP/1.1\r\n\r\n",
+                 "GET /snap\tshot HTTP/1.1\r\n\r\n",
+                 "GET /snap\x7fshot HTTP/1.1\r\n\r\n",
+                 "GET /snapshot HTTP/11.0\r\n\r\n",
+                 "GET /snapshot HTTP/1.10\r\n\r\n",
+             }) {
+            const std::string r = send_request(bad, empty_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            assert(r.substr(0, sep + 2).starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert(r.substr(sep + 4) == "Bad Request");
+        }
+        {
+            const std::string r = send_request("GET /snap", empty_state, true);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            assert(r.substr(0, sep + 2).starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert(r.substr(sep + 4) == "Bad Request");
+        }
+        // 400 responses for identifiable HEAD requests omit the response body (RFC 9110 §9.3.2).
+        for (const char *bad_head : {
+                 "HEAD /snap\tshot HTTP/1.1\r\n\r\n",
+                 "HEAD /snapshot HTTP/11.0\r\n\r\n",
+                 "HEAD no-leading-slash HTTP/1.1\r\n\r\n",
+             }) {
+            const std::string r = send_request(bad_head, empty_state);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert(hdrs.find("\r\nContent-Length: 11\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        {
+            const std::string r = send_request("HEAD /snapshot HTTP/1.1\r\nHost: local\r\n", empty_state, true);
+            const size_t sep = r.find("\r\n\r\n");
+            assert(sep != std::string::npos);
+            const std::string hdrs = r.substr(0, sep + 2);
+            assert(hdrs.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            assert(hdrs.find("\r\nContent-Length: 11\r\n") != std::string::npos);
+            assert(r.substr(sep + 4).empty());
+        }
+        // Empty EOF closes quietly without a response.
+        {
+            const std::string r = send_request("", empty_state, true);
+            assert(r.empty());
+        }
+    }
 
     return 0;
 }
