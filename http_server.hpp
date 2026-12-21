@@ -27,6 +27,67 @@ struct SharedFrameState {
     }
 };
 
+inline bool is_http_tchar(unsigned char ch) {
+    if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+        return true;
+    }
+    switch (ch) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ParsedRequestLine {
+    std::string method;
+    std::string path;
+    bool valid{false};
+};
+
+inline ParsedRequestLine parse_request_line(std::string_view req) {
+    const size_t line_end = req.find_first_of("\r\n");
+    const std::string_view line =
+        (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
+    const size_t sp1 = line.find(' ');
+    if (sp1 == std::string_view::npos || sp1 == 0) {
+        return {};
+    }
+    const size_t sp2 = line.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos || sp2 <= sp1 + 1) {
+        return {};
+    }
+    if (line.find(' ', sp2 + 1) != std::string_view::npos) {
+        return {};
+    }
+    const std::string_view method = line.substr(0, sp1);
+    const std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    const std::string_view version = line.substr(sp2 + 1);
+    for (const unsigned char ch : method) {
+        if (!is_http_tchar(ch)) {
+            return {};
+        }
+    }
+    if (target.empty() || target[0] != '/' || version.size() < 8 || !version.starts_with("HTTP/")) {
+        return {};
+    }
+    const std::string_view ver_num = version.substr(5);
+    const size_t dot = ver_num.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= ver_num.size()) {
+        return {};
+    }
+    for (size_t i = 0; i < ver_num.size(); ++i) {
+        if (i == dot) {
+            continue;
+        }
+        if (ver_num[i] < '0' || ver_num[i] > '9') {
+            return {};
+        }
+    }
+    return {std::string(method), std::string(target.substr(0, target.find('?'))), true};
+}
+
 inline std::string parse_request_path(std::string_view req) {
     const size_t line_end = req.find_first_of("\r\n");
     const std::string_view line =
@@ -68,6 +129,7 @@ inline bool send_all(int fd, const std::string &s) {
 enum class RequestReadStatus {
     Ok,
     Closed,
+    BadRequest,
     UriTooLong,
     HeadersTooLarge,
     Error,
@@ -105,7 +167,7 @@ inline RequestReadStatus read_request_head(int fd, std::string &out,
             return RequestReadStatus::Error;
         }
         if (n == 0) {
-            return out.empty() ? RequestReadStatus::Closed : RequestReadStatus::Ok;
+            return out.empty() ? RequestReadStatus::Closed : RequestReadStatus::BadRequest;
         }
 
         const size_t prev_len = out.size();
@@ -158,11 +220,44 @@ inline void handle_http_client(int fd, SharedFrameState &state,
         close(fd);
         return;
     }
+    if (status == RequestReadStatus::BadRequest) {
+        const std::string body = "Bad Request";
+        const std::string resp = "HTTP/1.1 400 Bad Request\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+        send_all(fd, resp);
+        close(fd);
+        return;
+    }
     if (status != RequestReadStatus::Ok) {
         close(fd);
         return;
     }
-    const std::string path = parse_request_path(request);
+    const ParsedRequestLine parsed = parse_request_line(request);
+    if (!parsed.valid) {
+        const std::string body = "Bad Request";
+        const std::string resp = "HTTP/1.1 400 Bad Request\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+        send_all(fd, resp);
+        close(fd);
+        return;
+    }
+    if (parsed.method != "GET" && parsed.method != "HEAD") {
+        const std::string body = "Method Not Allowed";
+        const std::string resp = "HTTP/1.1 405 Method Not Allowed\r\n"
+                                 "Allow: GET, HEAD\r\n"
+                                 "Content-Type: text/plain\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+        send_all(fd, resp);
+        close(fd);
+        return;
+    }
+    const bool is_head = (parsed.method == "HEAD");
+    const std::string &path = parsed.path;
 
     if (path == "/" || path == "/index.html") {
         const size_t html_len = std::strlen(html_page);
@@ -170,7 +265,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/html; charset=utf-8\r\n"
                                  "Content-Length: " + std::to_string(html_len) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp)) {
+        if (send_all(fd, resp) && !is_head) {
             send_all(fd, html_page, html_len);
         }
         close(fd);
@@ -185,8 +280,10 @@ inline void handle_http_client(int fd, SharedFrameState &state,
             const std::string resp = "HTTP/1.1 503 Service Unavailable\r\n"
                                      "Content-Type: text/plain\r\n"
                                      "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                     "Connection: close\r\n\r\n" + body;
-            send_all(fd, resp);
+                                     "Connection: close\r\n\r\n";
+            if (send_all(fd, resp) && !is_head) {
+                send_all(fd, body);
+            }
             close(fd);
             return;
         }
@@ -195,13 +292,22 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Length: " + std::to_string(frame.size()) + "\r\n"
                                  "Cache-Control: no-store\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp)) {
+        if (send_all(fd, resp) && !is_head) {
             send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size());
         }
         close(fd);
     } else if (path == "/stream.raw") {
         /* Raw MJPEG stream: consecutive JPEG frames with no multipart framing.
          * ffmpeg can consume this with: ffmpeg -f mjpeg -i http://host:8080/stream.raw ... */
+        if (is_head) {
+            const std::string resp = "HTTP/1.1 200 OK\r\n"
+                                     "Content-Type: video/x-mjpeg\r\n"
+                                     "Cache-Control: no-store\r\n"
+                                     "Connection: close\r\n\r\n";
+            send_all(fd, resp);
+            close(fd);
+            return;
+        }
         const std::string resp = "HTTP/1.1 200 OK\r\n"
                                  "Content-Type: video/x-mjpeg\r\n"
                                  "Cache-Control: no-store\r\n"
@@ -230,6 +336,15 @@ inline void handle_http_client(int fd, SharedFrameState &state,
         }
         close(fd);
     } else if (path == "/stream") {
+        if (is_head) {
+            const std::string resp = "HTTP/1.1 200 OK\r\n"
+                                     "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                                     "Cache-Control: no-store\r\n"
+                                     "Connection: close\r\n\r\n";
+            send_all(fd, resp);
+            close(fd);
+            return;
+        }
         const std::string resp = "HTTP/1.1 200 OK\r\n"
                                  "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                                  "Cache-Control: no-store\r\n"
@@ -267,8 +382,10 @@ inline void handle_http_client(int fd, SharedFrameState &state,
         const std::string resp = "HTTP/1.1 404 Not Found\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                 "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+                                 "Connection: close\r\n\r\n";
+        if (send_all(fd, resp) && !is_head) {
+            send_all(fd, body);
+        }
         close(fd);
     }
 }
