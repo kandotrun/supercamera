@@ -69,23 +69,26 @@ inline ParsedRequestLine parse_request_line(std::string_view req) {
             return {};
         }
     }
-    if (target.empty() || target[0] != '/' || version.size() < 8 || !version.starts_with("HTTP/")) {
-        return {};
-    }
-    const std::string_view ver_num = version.substr(5);
-    const size_t dot = ver_num.find('.');
-    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= ver_num.size()) {
-        return {};
-    }
-    for (size_t i = 0; i < ver_num.size(); ++i) {
-        if (i == dot) {
-            continue;
-        }
-        if (ver_num[i] < '0' || ver_num[i] > '9') {
+    for (const unsigned char ch : target) {
+        if (ch <= 0x1F || ch == 0x7F) {
             return {};
         }
     }
+    if (target.empty() || target[0] != '/' || version.size() != 8 || !version.starts_with("HTTP/")) {
+        return {};
+    }
+    if (version[5] < '0' || version[5] > '9' || version[6] != '.' ||
+        version[7] < '0' || version[7] > '9') {
+        return {};
+    }
     return {std::string(method), std::string(target.substr(0, target.find('?'))), true};
+}
+
+inline bool is_head_request_line(std::string_view req) {
+    const size_t line_end = req.find_first_of("\r\n");
+    const std::string_view line =
+        (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
+    return line.starts_with("HEAD ");
 }
 
 inline std::string parse_request_path(std::string_view req) {
@@ -201,32 +204,41 @@ inline void handle_http_client(int fd, SharedFrameState &state,
     std::string request;
     const RequestReadStatus status = read_request_head(fd, request, 4096, 16384, recv_timeout_ms);
     if (status == RequestReadStatus::UriTooLong) {
+        const bool is_head = is_head_request_line(request);
         const std::string body = "URI Too Long";
         const std::string resp = "HTTP/1.1 414 URI Too Long\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                 "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+                                 "Connection: close\r\n\r\n";
+        if (send_all(fd, resp) && !is_head) {
+            send_all(fd, body);
+        }
         close(fd);
         return;
     }
     if (status == RequestReadStatus::HeadersTooLarge) {
+        const bool is_head = is_head_request_line(request);
         const std::string body = "Request Header Fields Too Large";
         const std::string resp = "HTTP/1.1 431 Request Header Fields Too Large\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                 "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+                                 "Connection: close\r\n\r\n";
+        if (send_all(fd, resp) && !is_head) {
+            send_all(fd, body);
+        }
         close(fd);
         return;
     }
     if (status == RequestReadStatus::BadRequest) {
+        const bool is_head = is_head_request_line(request);
         const std::string body = "Bad Request";
         const std::string resp = "HTTP/1.1 400 Bad Request\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                 "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+                                 "Connection: close\r\n\r\n";
+        if (send_all(fd, resp) && !is_head) {
+            send_all(fd, body);
+        }
         close(fd);
         return;
     }
@@ -236,12 +248,15 @@ inline void handle_http_client(int fd, SharedFrameState &state,
     }
     const ParsedRequestLine parsed = parse_request_line(request);
     if (!parsed.valid) {
+        const bool is_head = is_head_request_line(request);
         const std::string body = "Bad Request";
         const std::string resp = "HTTP/1.1 400 Bad Request\r\n"
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                                 "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+                                 "Connection: close\r\n\r\n";
+        if (send_all(fd, resp) && !is_head) {
+            send_all(fd, body);
+        }
         close(fd);
         return;
     }
