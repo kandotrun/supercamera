@@ -141,6 +141,9 @@ inline bool send_all_bounded(int fd, const char *data, size_t len, int timeout_m
         if (exit_program != nullptr && exit_program->load()) {
             return false;
         }
+        if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
         const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
             sent += static_cast<size_t>(n);

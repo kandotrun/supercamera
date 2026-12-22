@@ -459,7 +459,7 @@ int main() {
         }
     }
 
-    // Stalled clients that stop reading must time out cleanly instead of blocking forever.
+    // Stalled clients that stop reading must wait up to send_timeout_ms and then time out cleanly.
     for (const char *req : {"GET /snapshot HTTP/1.1\r\n\r\n", "GET /stream HTTP/1.1\r\n\r\n",
                             "GET /stream.raw HTTP/1.1\r\n\r\n"}) {
         int fds[2];
@@ -478,11 +478,17 @@ int main() {
         std::atomic_bool exit_flag{false};
 
         auto done = std::async(std::launch::async, [&] {
-            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 120);
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 150);
         });
         assert(send_all(fds[1], std::string(req)));
+        // Must still be waiting before send_timeout_ms elapses (not aborting on the first EAGAIN).
+        assert(done.wait_for(std::chrono::milliseconds(60)) == std::future_status::timeout);
         assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
         done.get();
+        char hdr[64];
+        const ssize_t n = recv(fds[1], hdr, sizeof(hdr), MSG_DONTWAIT);
+        assert(n > 0);
+        assert(std::string(hdr, static_cast<size_t>(n)).starts_with("HTTP/1.1 200 OK\r\n"));
         close(fds[1]);
     }
 
@@ -507,10 +513,15 @@ int main() {
             handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 10000);
         });
         assert(send_all(fds[1], std::string("GET /snapshot HTTP/1.1\r\n\r\n")));
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        // Confirm the handler is actively blocked waiting to drain before signaling exit.
+        assert(done.wait_for(std::chrono::milliseconds(80)) == std::future_status::timeout);
         exit_flag = true;
         assert(done.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
         done.get();
+        char hdr[64];
+        const ssize_t n = recv(fds[1], hdr, sizeof(hdr), MSG_DONTWAIT);
+        assert(n > 0);
+        assert(std::string(hdr, static_cast<size_t>(n)).starts_with("HTTP/1.1 200 OK\r\n"));
         close(fds[1]);
     }
 
