@@ -50,6 +50,38 @@ static std::string read_all(int fd, int timeout_ms = 2000) {
     return read_all_until(fd, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
 
+static void wait_for_http_ok_peek(int fd, int timeout_ms = 1000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char hdr[64];
+    for (;;) {
+        const ssize_t n = recv(fd, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+        if (n >= 17) {
+            assert(std::string(hdr, static_cast<size_t>(n)).starts_with("HTTP/1.1 200 OK\r\n"));
+            return;
+        }
+        if (n == 0) {
+            assert(false && "peer closed before sending HTTP 200 header");
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            assert(false && "unexpected recv error while waiting for HTTP header");
+        }
+        const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        assert(remaining_ms > 0 && "timed out waiting for HTTP response header");
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int ready = poll(&pfd, 1, static_cast<int>(remaining_ms));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        assert(ready > 0 && "timed out polling for HTTP response header");
+        if (n > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+}
+
 static void assert_stream_exits_on_disconnect(const char *request) {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -481,14 +513,12 @@ int main() {
             handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 150);
         });
         assert(send_all(fds[1], std::string(req)));
+        // Confirm the handler started sending headers (without draining) before asserting wait duration.
+        wait_for_http_ok_peek(fds[1]);
         // Must still be waiting before send_timeout_ms elapses (not aborting on the first EAGAIN).
         assert(done.wait_for(std::chrono::milliseconds(60)) == std::future_status::timeout);
         assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
         done.get();
-        char hdr[64];
-        const ssize_t n = recv(fds[1], hdr, sizeof(hdr), MSG_DONTWAIT);
-        assert(n > 0);
-        assert(std::string(hdr, static_cast<size_t>(n)).starts_with("HTTP/1.1 200 OK\r\n"));
         close(fds[1]);
     }
 
@@ -513,15 +543,12 @@ int main() {
             handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 10000);
         });
         assert(send_all(fds[1], std::string("GET /snapshot HTTP/1.1\r\n\r\n")));
-        // Confirm the handler is actively blocked waiting to drain before signaling exit.
+        // Confirm the handler started sending headers (without draining) and stays blocked until exit.
+        wait_for_http_ok_peek(fds[1]);
         assert(done.wait_for(std::chrono::milliseconds(80)) == std::future_status::timeout);
         exit_flag = true;
         assert(done.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
         done.get();
-        char hdr[64];
-        const ssize_t n = recv(fds[1], hdr, sizeof(hdr), MSG_DONTWAIT);
-        assert(n > 0);
-        assert(std::string(hdr, static_cast<size_t>(n)).starts_with("HTTP/1.1 200 OK\r\n"));
         close(fds[1]);
     }
 
