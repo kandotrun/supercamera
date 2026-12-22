@@ -459,6 +459,61 @@ int main() {
         }
     }
 
+    // Stalled clients that stop reading must time out cleanly instead of blocking forever.
+    for (const char *req : {"GET /snapshot HTTP/1.1\r\n\r\n", "GET /stream HTTP/1.1\r\n\r\n",
+                            "GET /stream.raw HTTP/1.1\r\n\r\n"}) {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        int buf_sz = 4096;
+        (void)setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        (void)setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+        SharedFrameState state;
+        std::vector<uint8_t> big_frame(512 * 1024, 0xAB);
+        big_frame[0] = 0xFF;
+        big_frame[1] = 0xD8;
+        big_frame[big_frame.size() - 2] = 0xFF;
+        big_frame[big_frame.size() - 1] = 0xD9;
+        state.update(big_frame);
+        std::atomic_bool exit_flag{false};
+
+        auto done = std::async(std::launch::async, [&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 120);
+        });
+        assert(send_all(fds[1], std::string(req)));
+        assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        done.get();
+        close(fds[1]);
+    }
+
+    // Setting exit_program interrupts an in-progress blocked send promptly.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        int buf_sz = 4096;
+        (void)setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        (void)setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+        SharedFrameState state;
+        std::vector<uint8_t> big_frame(512 * 1024, 0xCD);
+        big_frame[0] = 0xFF;
+        big_frame[1] = 0xD8;
+        big_frame[big_frame.size() - 2] = 0xFF;
+        big_frame[big_frame.size() - 1] = 0xD9;
+        state.update(big_frame);
+        std::atomic_bool exit_flag{false};
+
+        auto done = std::async(std::launch::async, [&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>", 1000, 10000);
+        });
+        assert(send_all(fds[1], std::string("GET /snapshot HTTP/1.1\r\n\r\n")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        exit_flag = true;
+        assert(done.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+        done.get();
+        close(fds[1]);
+    }
+
     return 0;
 }
 CPP
