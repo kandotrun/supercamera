@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -129,6 +130,75 @@ inline bool send_all(int fd, const std::string &s) {
     return send_all(fd, s.data(), s.size());
 }
 
+inline bool send_all_bounded(int fd, const char *data, size_t len, int timeout_ms,
+                             const std::atomic_bool *exit_program = nullptr) {
+    const bool has_timeout = timeout_ms > 0;
+    const auto deadline = has_timeout
+        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+        : std::chrono::steady_clock::time_point{};
+    size_t sent = 0;
+    while (sent < len) {
+        if (exit_program != nullptr && exit_program->load()) {
+            return false;
+        }
+        if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return false;
+        }
+        int wait_ms = (exit_program != nullptr) ? 50 : -1;
+        if (has_timeout) {
+            const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining_us <= 0) {
+                return false;
+            }
+            const int rem_ms = static_cast<int>((remaining_us + 999) / 1000);
+            if (wait_ms < 0 || rem_ms < wait_ms) {
+                wait_ms = rem_ms;
+            }
+        }
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        const int ready = poll(&pfd, 1, wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (ready == 0) {
+            if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+            (pfd.revents & POLLOUT) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool send_all_bounded(int fd, const std::string &s, int timeout_ms,
+                             const std::atomic_bool *exit_program = nullptr) {
+    return send_all_bounded(fd, s.data(), s.size(), timeout_ms, exit_program);
+}
+
 enum class RequestReadStatus {
     Ok,
     Closed,
@@ -200,7 +270,14 @@ inline RequestReadStatus read_request_head(int fd, std::string &out,
 inline void handle_http_client(int fd, SharedFrameState &state,
                                const std::atomic_bool &exit_program,
                                const char *html_page,
-                               int recv_timeout_ms = 5000) {
+                               int recv_timeout_ms = 5000,
+                               int send_timeout_ms = 5000) {
+    const auto write_str = [&](const std::string &s) {
+        return send_all_bounded(fd, s, send_timeout_ms, &exit_program);
+    };
+    const auto write_buf = [&](const char *data, size_t len) {
+        return send_all_bounded(fd, data, len, send_timeout_ms, &exit_program);
+    };
     std::string request;
     const RequestReadStatus status = read_request_head(fd, request, 4096, 16384, recv_timeout_ms);
     if (status == RequestReadStatus::UriTooLong) {
@@ -210,8 +287,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, body);
+        if (write_str(resp) && !is_head) {
+            write_str(body);
         }
         close(fd);
         return;
@@ -223,8 +300,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, body);
+        if (write_str(resp) && !is_head) {
+            write_str(body);
         }
         close(fd);
         return;
@@ -236,8 +313,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, body);
+        if (write_str(resp) && !is_head) {
+            write_str(body);
         }
         close(fd);
         return;
@@ -254,8 +331,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, body);
+        if (write_str(resp) && !is_head) {
+            write_str(body);
         }
         close(fd);
         return;
@@ -267,7 +344,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n" + body;
-        send_all(fd, resp);
+        write_str(resp);
         close(fd);
         return;
     }
@@ -280,8 +357,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/html; charset=utf-8\r\n"
                                  "Content-Length: " + std::to_string(html_len) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, html_page, html_len);
+        if (write_str(resp) && !is_head) {
+            write_buf(html_page, html_len);
         }
         close(fd);
     } else if (path == "/snapshot") {
@@ -296,8 +373,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                      "Content-Type: text/plain\r\n"
                                      "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                      "Connection: close\r\n\r\n";
-            if (send_all(fd, resp) && !is_head) {
-                send_all(fd, body);
+            if (write_str(resp) && !is_head) {
+                write_str(body);
             }
             close(fd);
             return;
@@ -307,8 +384,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Length: " + std::to_string(frame.size()) + "\r\n"
                                  "Cache-Control: no-store\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size());
+        if (write_str(resp) && !is_head) {
+            write_buf(reinterpret_cast<const char *>(frame.data()), frame.size());
         }
         close(fd);
     } else if (path == "/stream.raw") {
@@ -319,7 +396,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                      "Content-Type: video/x-mjpeg\r\n"
                                      "Cache-Control: no-store\r\n"
                                      "Connection: close\r\n\r\n";
-            send_all(fd, resp);
+            write_str(resp);
             close(fd);
             return;
         }
@@ -327,7 +404,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: video/x-mjpeg\r\n"
                                  "Cache-Control: no-store\r\n"
                                  "Connection: keep-alive\r\n\r\n";
-        if (!send_all(fd, resp)) {
+        if (!write_str(resp)) {
             close(fd);
             return;
         }
@@ -343,7 +420,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
             }
             if (!frame.empty() && count != last_count) {
                 last_count = count;
-                if (!send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size())) {
+                if (!write_buf(reinterpret_cast<const char *>(frame.data()), frame.size())) {
                     break;
                 }
             }
@@ -356,7 +433,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                      "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                                      "Cache-Control: no-store\r\n"
                                      "Connection: close\r\n\r\n";
-            send_all(fd, resp);
+            write_str(resp);
             close(fd);
             return;
         }
@@ -364,7 +441,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                                  "Cache-Control: no-store\r\n"
                                  "Connection: keep-alive\r\n\r\n";
-        if (!send_all(fd, resp)) {
+        if (!write_str(resp)) {
             close(fd);
             return;
         }
@@ -383,9 +460,9 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                 const std::string header = "--frame\r\n"
                                            "Content-Type: image/jpeg\r\n"
                                            "Content-Length: " + std::to_string(frame.size()) + "\r\n\r\n";
-                if (!send_all(fd, header) ||
-                    !send_all(fd, reinterpret_cast<const char *>(frame.data()), frame.size()) ||
-                    !send_all(fd, "\r\n")) {
+                if (!write_str(header) ||
+                    !write_buf(reinterpret_cast<const char *>(frame.data()), frame.size()) ||
+                    !write_str("\r\n")) {
                     break;
                 }
             }
@@ -398,8 +475,8 @@ inline void handle_http_client(int fd, SharedFrameState &state,
                                  "Content-Type: text/plain\r\n"
                                  "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                  "Connection: close\r\n\r\n";
-        if (send_all(fd, resp) && !is_head) {
-            send_all(fd, body);
+        if (write_str(resp) && !is_head) {
+            write_str(body);
         }
         close(fd);
     }
