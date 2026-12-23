@@ -391,11 +391,30 @@ int main() {
         wait_for_http_ok_peek(fds[1]);
         std::this_thread::sleep_for(std::chrono::milliseconds(200));  // several idle polls
         state.update({0xFF, 0xD8, 0x03, 0x04, 0xFF, 0xD9});
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // Wait (bounded) until both frames reached the client, then allow more idle polls.
+        std::string resp;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            struct pollfd pfd{};
+            pfd.fd = fds[1];
+            pfd.events = POLLIN;
+            if (poll(&pfd, 1, 50) > 0) {
+                char buf[512];
+                const ssize_t n = recv(fds[1], buf, sizeof(buf), MSG_DONTWAIT);
+                assert(n > 0);
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            const size_t sep = resp.find("\r\n\r\n");
+            if (sep != std::string::npos && resp.size() >= sep + 4 + f1.size() + f2.size()) {
+                break;
+            }
+            assert(std::chrono::steady_clock::now() < deadline && "frames not delivered in time");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));  // a duplicate would show up here
         exit_flag = true;
         assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
         done.get();
-        const std::string resp = read_all(fds[1]);
+        resp += read_all(fds[1]);
         close(fds[1]);
         const size_t body = resp.find("\r\n\r\n");
         assert(body != std::string::npos);
