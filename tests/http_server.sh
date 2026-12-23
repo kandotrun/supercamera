@@ -341,6 +341,67 @@ int main() {
     assert_stream_exits_on_disconnect("GET /stream HTTP/1.1\r\n\r\n");
     assert_stream_exits_on_disconnect("GET /stream.raw HTTP/1.1\r\n\r\n");
 
+    // take_if_new() copies a frame only when it is newer than the caller's last seen count.
+    {
+        SharedFrameState state;
+        uint32_t last = 0;
+        std::vector<uint8_t> out{0xAA};
+        assert(!state.take_if_new(last, out));      // nothing captured yet
+        assert(out == std::vector<uint8_t>{0xAA});
+
+        state.update({0xFF, 0xD8, 0x01, 0xFF, 0xD9});
+        assert(state.take_if_new(last, out));       // first frame is delivered
+        assert((out == std::vector<uint8_t>{0xFF, 0xD8, 0x01, 0xFF, 0xD9}));
+        assert(last == 1);
+
+        out.assign({0xBB});
+        const uint8_t *data_before = out.data();
+        assert(!state.take_if_new(last, out));      // idle poll: no copy, no change
+        assert(out == std::vector<uint8_t>{0xBB});
+        assert(out.data() == data_before);
+        assert(last == 1);
+
+        state.update({0xFF, 0xD8, 0x02, 0xFF, 0xD9});
+        assert(state.take_if_new(last, out));       // newer frame is delivered once
+        assert((out == std::vector<uint8_t>{0xFF, 0xD8, 0x02, 0xFF, 0xD9}));
+        assert(last == 2);
+        assert(!state.take_if_new(last, out));
+
+        SharedFrameState empty_update;              // an empty frame is never emitted or consumed
+        uint32_t empty_last = 0;
+        std::vector<uint8_t> empty_out;
+        empty_update.update({});
+        assert(!empty_update.take_if_new(empty_last, empty_out));
+        assert(empty_last == 0);
+    }
+
+    // /stream.raw sends each frame exactly once, even while idle polls repeat.
+    {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        SharedFrameState state;
+        std::atomic_bool exit_flag{false};
+        const std::string f1("\xFF\xD8\x01\x02\xFF\xD9", 6);
+        const std::string f2("\xFF\xD8\x03\x04\xFF\xD9", 6);
+        state.update({0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9});
+        auto done = std::async(std::launch::async, [&] {
+            handle_http_client(fds[0], state, exit_flag, "<html>ok</html>");
+        });
+        assert(send_all(fds[1], std::string("GET /stream.raw HTTP/1.1\r\n\r\n")));
+        wait_for_http_ok_peek(fds[1]);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));  // several idle polls
+        state.update({0xFF, 0xD8, 0x03, 0x04, 0xFF, 0xD9});
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        exit_flag = true;
+        assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        done.get();
+        const std::string resp = read_all(fds[1]);
+        close(fds[1]);
+        const size_t body = resp.find("\r\n\r\n");
+        assert(body != std::string::npos);
+        assert(resp.substr(body + 4) == f1 + f2);
+    }
+
     // HEAD requests return status and headers with empty bodies and never block on streams.
     {
         auto send_request = [](const std::string &req, SharedFrameState &state, bool shutdown_wr = false) {
