@@ -26,6 +26,19 @@ struct SharedFrameState {
         latest_frame = pic;
         frame_count++;
     }
+
+    /* Copy the latest frame into `frame` only when it is newer than
+     * `last_count`; idle polls (no new frame) copy nothing. */
+    bool take_if_new(uint32_t &last_count, std::vector<uint8_t> &frame) {
+        std::lock_guard lock(mtx);
+        const uint32_t count = frame_count.load();
+        if (count == last_count || latest_frame.empty()) {
+            return false;
+        }
+        last_count = count;
+        frame = latest_frame;
+        return true;
+    }
 };
 
 inline bool is_http_tchar(unsigned char ch) {
@@ -412,14 +425,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
         uint32_t last_count = 0;
         while (!exit_program) {
             std::vector<uint8_t> frame;
-            uint32_t count;
-            {
-                std::lock_guard lock(state.mtx);
-                frame = state.latest_frame;
-                count = state.frame_count.load();
-            }
-            if (!frame.empty() && count != last_count) {
-                last_count = count;
+            if (state.take_if_new(last_count, frame)) {
                 if (!write_buf(reinterpret_cast<const char *>(frame.data()), frame.size())) {
                     break;
                 }
@@ -449,14 +455,7 @@ inline void handle_http_client(int fd, SharedFrameState &state,
         uint32_t last_count = 0;
         while (!exit_program) {
             std::vector<uint8_t> frame;
-            uint32_t count;
-            {
-                std::lock_guard lock(state.mtx);
-                frame = state.latest_frame;
-                count = state.frame_count.load();
-            }
-            if (!frame.empty() && count != last_count) {
-                last_count = count;
+            if (state.take_if_new(last_count, frame)) {
                 const std::string header = "--frame\r\n"
                                            "Content-Type: image/jpeg\r\n"
                                            "Content-Length: " + std::to_string(frame.size()) + "\r\n\r\n";
